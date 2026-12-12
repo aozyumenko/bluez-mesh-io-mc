@@ -1501,6 +1501,21 @@ gboolean hfp_hf_set_configuration(struct media_endpoint *endpoint,
 						cb, user_data, destroy, -1);
 }
 
+void hfp_hf_clear_configuration(struct media_endpoint *endpoint,
+					struct btd_device *device)
+{
+	struct media_transport *transport;
+
+	if (!endpoint)
+		return;
+
+	transport = find_device_transport(endpoint, device);
+	if (!transport)
+		return;
+
+	clear_configuration(endpoint, transport);
+}
+
 static bool endpoint_init_sco(struct media_endpoint *endpoint,
 						int *err)
 {
@@ -3765,11 +3780,23 @@ error:
 	return false;
 }
 
+static bool probe_hfp_hf(struct media_adapter *adapter)
+{
+	struct btd_profile *profile;
+
+	profile = btd_profile_find_remote_uuid(HFP_AG_UUID);
+	if (!profile || profile->external)
+		return false;
+
+	return true;
+}
+
 static const struct {
 	const char *name;
 	bool (*probe)(struct media_adapter *adapter);
 } features[] = {
 	{ "tx-timestamping", probe_tx_timestamping },
+	{ "hfp-hf", probe_hfp_hf },
 };
 
 static gboolean supported_features(const GDBusPropertyTable *property,
@@ -3850,6 +3877,29 @@ int media_register(struct btd_adapter *btd_adapter)
 	adapters = g_slist_append(adapters, adapter);
 
 	return 0;
+}
+
+void media_settings_changed(struct btd_adapter *btd_adapter, uint32_t changed)
+{
+	GSList *l;
+
+	if (!(changed & (MGMT_SETTING_CIS_CENTRAL |
+				MGMT_SETTING_CIS_PERIPHERAL |
+				MGMT_SETTING_ISO_BROADCASTER |
+				MGMT_SETTING_ISO_SYNC_RECEIVER)))
+		return;
+
+	for (l = adapters; l; l = l->next) {
+		struct media_adapter *adapter = l->data;
+
+		if (adapter->btd_adapter == btd_adapter) {
+			g_dbus_emit_property_changed(btd_get_dbus_connection(),
+						adapter_get_path(btd_adapter),
+						MEDIA_INTERFACE,
+						"SupportedUUIDs");
+			return;
+		}
+	}
 }
 
 void media_unregister(struct btd_adapter *btd_adapter)

@@ -76,6 +76,7 @@ struct btd_adv_client {
 	unsigned int to_id;
 	unsigned int disc_to_id;
 	unsigned int add_adv_id;
+	unsigned int free_id;
 	GDBusClient *client;
 	GDBusProxy *proxy;
 	DBusMessage *reg;
@@ -112,6 +113,11 @@ static bool match_client(const void *a, const void *b)
 static void client_free(void *data)
 {
 	struct btd_adv_client *client = data;
+
+	if (client->free_id) {
+		g_source_remove(client->free_id);
+		client->free_id = 0;
+	}
 
 	if (client->to_id > 0)
 		timeout_remove(client->to_id);
@@ -158,9 +164,21 @@ static void client_free(void *data)
 
 static gboolean client_free_idle_cb(void *data)
 {
+	struct btd_adv_client *client = data;
+
+	client->free_id = 0;
+
 	client_free(data);
 
 	return FALSE;
+}
+
+static void client_free_idle(struct btd_adv_client *client)
+{
+	if (client->free_id)
+		return;
+
+	client->free_id = g_idle_add(client_free_idle_cb, client);
 }
 
 static void client_release(void *data)
@@ -211,7 +229,7 @@ static void client_remove(struct btd_adv_client *client)
 
 	queue_remove(client->manager->clients, client);
 
-	g_idle_add(client_free_idle_cb, client);
+	client_free_idle(client);
 
 	g_dbus_emit_property_changed(btd_get_dbus_connection(),
 				adapter_get_path(client->manager->adapter),
@@ -1042,7 +1060,7 @@ static int refresh_legacy_adv(struct btd_adv_client *client,
 
 	cp->flags = htobl(flags);
 	cp->instance = client->instance;
-	cp->duration = client->duration;
+	cp->duration = cpu_to_le16(client->duration);
 	cp->adv_data_len = adv_data_len;
 	cp->scan_rsp_len = scan_rsp_len;
 	memcpy(cp->data, adv_data, adv_data_len);
@@ -1093,13 +1111,13 @@ static int refresh_extended_adv(struct btd_adv_client *client,
 	 */
 
 	if (client->duration) {
-		cp.duration = client->duration;
+		cp.duration = cpu_to_le16(client->duration);
 		flags |= MGMT_ADV_PARAM_DURATION;
 	}
 
 	if (client->min_interval && client->max_interval) {
-		cp.min_interval = client->min_interval;
-		cp.max_interval = client->max_interval;
+		cp.min_interval = cpu_to_le32(client->min_interval);
+		cp.max_interval = cpu_to_le32(client->max_interval);
 		flags |= MGMT_ADV_PARAM_INTERVALS;
 	}
 
@@ -1388,7 +1406,8 @@ static void add_client_complete(struct btd_adv_client *client, uint8_t status)
 		reply = btd_error_failed(client->reg,
 					"Failed to register advertisement");
 		queue_remove(client->manager->clients, client);
-		g_idle_add(client_free_idle_cb, client);
+		g_dbus_client_set_disconnect_watch(client->client, NULL, NULL);
+		client_free_idle(client);
 
 	} else {
 		DBusMessageIter iter;
@@ -1427,8 +1446,6 @@ static void add_adv_callback(uint8_t status, uint16_t length,
 
 	client->instance = rp->instance;
 
-	g_dbus_client_set_disconnect_watch(client->client, client_disconnect_cb,
-									client);
 	DBG("Advertisement registered: %s", client->path);
 
 	g_dbus_emit_property_changed(btd_get_dbus_connection(),
@@ -1641,8 +1658,9 @@ static void client_proxy_added(GDBusProxy *proxy, void *data)
 
 	/* Failed to publish for some reason, remove. */
 	queue_remove(client->manager->clients, client);
+	g_dbus_client_set_disconnect_watch(client->client, NULL, NULL);
 
-	g_idle_add(client_free_idle_cb, client);
+	client_free_idle(client);
 
 	g_dbus_send_message(btd_get_dbus_connection(), reply);
 
@@ -1756,6 +1774,9 @@ static DBusMessage *register_advertisement(DBusConnection *conn,
 	client->reg = dbus_message_ref(msg);
 
 	queue_push_tail(manager->clients, client);
+
+	g_dbus_client_set_disconnect_watch(client->client, client_disconnect_cb,
+									client);
 
 	return NULL;
 }
@@ -2158,6 +2179,10 @@ void btd_adv_manager_destroy(struct btd_adv_manager *manager)
 static void manager_refresh(void *data, void *user_data)
 {
 	struct btd_adv_client *client = data;
+
+	/* Only a peripheral without its own Flags depends on discoverable */
+	if (client->type != AD_TYPE_PERIPHERAL || bt_ad_has_flags(client->data))
+		return;
 
 	refresh_advertisement(client, NULL);
 }

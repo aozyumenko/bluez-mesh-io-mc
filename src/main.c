@@ -151,6 +151,7 @@ static const char *gatt_options[] = {
 	"ExchangeMTU",
 	"Channels",
 	"Client",
+	"NotifyMultiple",
 	"ExportClaimedServices",
 	"Security",
 	NULL
@@ -184,8 +185,21 @@ static const char *avrcp_options[] = {
 	NULL
 };
 
+static const char * const input_options[] = {
+	"LongReportMap",
+	NULL
+};
+
 static const char *advmon_options[] = {
 	"RSSISamplingPeriod",
+	NULL
+};
+
+static const char *const hdt_options[] = {
+	"DefaultMICLength",
+	"DefaultPacketFormat",
+	"DefaultRates",
+	"EKSOpportunistic",
 	NULL
 };
 
@@ -201,8 +215,10 @@ static const struct group_table {
 	{ "CSIS",	csip_options },
 	{ "AVDTP",	avdtp_options },
 	{ "AVRCP",	avrcp_options },
+	{ "Input",	input_options },
 	{ "ChannelSounding",	bcs_options },
 	{ "AdvMon",	advmon_options },
+	{ "HDT",	hdt_options },
 	{ }
 };
 
@@ -1190,6 +1206,35 @@ static void parse_gatt_seclevel(GKeyFile *config)
 	g_free(str);
 }
 
+static void parse_gatt_mnotify(GKeyFile *config)
+{
+	char *str = NULL;
+	char *endptr = NULL;
+	long val;
+
+	parse_config_string(config, "GATT", "NotifyMultiple", &str);
+	if (!str)
+		return;
+
+	if (!strcmp(str, "false") || !strcmp(str, "no") ||
+				!strcmp(str, "off")) {
+		btd_opts.gatt_mnotify = -1;
+	} else if (!strcmp(str, "true") || !strcmp(str, "yes") ||
+				!strcmp(str, "on")) {
+		btd_opts.gatt_mnotify = 0;
+	} else {
+		val = strtol(str, &endptr, 0);
+		if (!endptr || *endptr != '\0' || val < 0 || val > INT_MAX)
+			error("Invalid value for NotifyMultiple=%s", str);
+		else
+			btd_opts.gatt_mnotify = val;
+	}
+
+	DBG("NotifyMultiple=%d", btd_opts.gatt_mnotify);
+
+	g_free(str);
+}
+
 static void parse_gatt(GKeyFile *config)
 {
 	parse_gatt_cache(config);
@@ -1199,6 +1244,7 @@ static void parse_gatt(GKeyFile *config)
 	parse_config_u8(config, "GATT", "Channels", &btd_opts.gatt_channels,
 				1, 6);
 	parse_config_bool(config, "GATT", "Client", &btd_opts.gatt_client);
+	parse_gatt_mnotify(config);
 	parse_gatt_export(config);
 	parse_gatt_seclevel(config);
 }
@@ -1360,6 +1406,18 @@ static void parse_avrcp(GKeyFile *config)
 		&btd_opts.avrcp.volume_category);
 }
 
+static void parse_input(GKeyFile *config)
+{
+	/* Cap the Report Map to 512 octets by default when testing, e.g.
+	 * for qualification.
+	 */
+	btd_opts.input.long_report_map = !btd_opts.testing;
+
+	if (config)
+		parse_config_bool(config, "Input", "LongReportMap",
+					&btd_opts.input.long_report_map);
+}
+
 static void parse_advmon(GKeyFile *config)
 {
 	parse_config_u8(config, "AdvMon", "RSSISamplingPeriod",
@@ -1367,10 +1425,46 @@ static void parse_advmon(GKeyFile *config)
 				0, UINT8_MAX);
 }
 
+static void parse_hdt(GKeyFile *config)
+{
+	int val;
+	bool bval;
+
+	/* BLUETOOTH CORE SPECIFICATION Version 7.0 | Vol 4, Part E,
+	 * Section 7.8.159:
+	 *
+	 * Preferred_MIC_Length: 0x01 Preferred MIC length is 64 bits.
+	 * 0x02 MIC length is 128 bits (default). All other values Reserved
+	 * for future use.
+	 *
+	 * So 0x00 (32 bits) is not valid, the controller would reject it.
+	 */
+	if (parse_config_int(config, "HDT", "DefaultMICLength", &val, 1, 2))
+		btd_opts.hdt.mic_len = val;
+
+	/* Preferred_Packet_Format: 0x00 any supported, 0x01 packet format 0,
+	 * 0x02 packet format 1. All other values Reserved for future use.
+	 */
+	if (parse_config_int(config, "HDT", "DefaultPacketFormat", &val, 0, 2))
+		btd_opts.hdt.format = val;
+
+	/* Preferred_ACL_Rates: bits 0 to 4 are HDT2, HDT3, HDT4, HDT6 and
+	 * HDT7.5. All other bits Reserved for future use.
+	 */
+	if (parse_config_int(config, "HDT", "DefaultRates", &val, 0, 0x1f))
+		btd_opts.hdt.rates = val;
+
+	if (parse_config_bool(config, "HDT", "EKSOpportunistic", &bval))
+		btd_opts.hdt.eks_oppt = bval ? 1 : 0;
+}
+
 static void parse_config(GKeyFile *config)
 {
-	if (!config)
+	if (!config) {
+		/* Apply the defaults depending on Testing, set with -T */
+		parse_input(NULL);
 		return;
+	}
 
 	check_config(config);
 
@@ -1384,8 +1478,10 @@ static void parse_config(GKeyFile *config)
 	parse_csis(config);
 	parse_avdtp(config);
 	parse_avrcp(config);
+	parse_input(config);
 	parse_le_cs_config(config);
 	parse_advmon(config);
+	parse_hdt(config);
 }
 
 static void init_defaults(void)
@@ -1413,6 +1509,11 @@ static void init_defaults(void)
 	btd_opts.defaults.le.addr_resolution = 0x01;
 	btd_opts.defaults.le.enable_advmon_interleave_scan = 0xFF;
 
+	btd_opts.hdt.mic_len = -1;
+	btd_opts.hdt.format = -1;
+	btd_opts.hdt.rates = -1;
+	btd_opts.hdt.eks_oppt = -1;
+
 	if (sscanf(VERSION, "%hhu.%hhu", &major, &minor) != 2)
 		return;
 
@@ -1425,6 +1526,7 @@ static void init_defaults(void)
 	btd_opts.gatt_mtu = BT_ATT_MAX_LE_MTU;
 	btd_opts.gatt_channels = 1;
 	btd_opts.gatt_client = true;
+	btd_opts.gatt_mnotify = 0;
 	btd_opts.gatt_export = BT_GATT_EXPORT_READ_ONLY;
 	btd_opts.gatt_seclevel = BT_ATT_SECURITY_AUTO;
 
@@ -1433,6 +1535,8 @@ static void init_defaults(void)
 
 	btd_opts.avrcp.volume_without_target = false;
 	btd_opts.avrcp.volume_category = true;
+
+	btd_opts.input.long_report_map = true;
 
 	btd_opts.advmon.rssi_sampling_period = 0xFF;
 	btd_opts.csis.encrypt = true;

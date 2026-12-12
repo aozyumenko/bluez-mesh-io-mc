@@ -51,6 +51,9 @@
 /* The default of 672 does not work */
 #define ASHA_CONNECTION_MTU 512
 
+/* Connection interval units: microseconds to 1.25 ms */
+#define ASHA_INTERVAL_UNIT 1250
+
 struct bt_asha_device {
 	struct bt_asha *asha;
 	struct btd_device *device;
@@ -61,6 +64,22 @@ struct bt_asha_device {
 
 	unsigned int resume_id;
 };
+
+static void asha_send_interval(struct bt_asha_device *asha_dev)
+{
+	uint32_t interval;
+
+	if (!btd_device_get_conn_params(asha_dev->device, &interval, NULL,
+								NULL, NULL))
+		return;
+
+	interval /= ASHA_INTERVAL_UNIT;
+
+	DBG("ASHA connection interval %u", interval);
+
+	if (!bt_asha_set_connection_interval(asha_dev->asha, interval))
+		DBG("Could not send ASHA connection interval notification");
+}
 
 static char *make_endpoint_path(struct bt_asha_device *asha_dev)
 {
@@ -88,6 +107,8 @@ static void connect_cb(GIOChannel *io, GError *err, gpointer user_data)
 	struct connect_data *conn_data = user_data;
 	struct bt_asha_device *asha_dev = conn_data->asha_dev;
 	GError *gerr = NULL;
+	uint32_t phys;
+	int fd;
 
 	if (err) {
 		error("%s", err->message);
@@ -105,7 +126,18 @@ static void connect_cb(GIOChannel *io, GError *err, gpointer user_data)
 		g_error_free(gerr);
 	}
 
+	/*
+	 * Allow LE 2M with LE 1M fallback. Older kernels may lack BT_PHY.
+	 */
+	phys = BT_PHY_LE_1M_TX | BT_PHY_LE_1M_RX |
+			BT_PHY_LE_2M_TX | BT_PHY_LE_2M_RX;
+	fd = g_io_channel_unix_get_fd(io);
+	if (setsockopt(fd, SOL_BLUETOOTH, BT_PHY, &phys, sizeof(phys)) < 0)
+		DBG("Could not set LE 2M PHY preference: %s", strerror(errno));
+
 	asha_dev->io = io;
+
+	asha_send_interval(asha_dev);
 
 	bt_asha_start(asha_dev->asha, conn_data->cb,
 					conn_data->cb_user_data);
@@ -355,6 +387,8 @@ static int asha_source_device_probe(struct btd_service *service)
 	return 0;
 }
 
+static void asha_source_endpoint_unregister(struct bt_asha_device *asha);
+
 static void asha_source_device_remove(struct btd_service *service)
 {
 	struct bt_asha_device *asha_dev;
@@ -370,6 +404,13 @@ static void asha_source_device_remove(struct btd_service *service)
 		DBG("Not handling ASHA profile");
 		return;
 	}
+
+	/* The endpoint and transport are normally unregistered on disconnect,
+	 * but the service can also be removed without a disconnect callback
+	 * (e.g. when the device is blocked), and their D-Bus objects would
+	 * then keep pointing to the freed device.
+	 */
+	asha_source_endpoint_unregister(asha_dev);
 
 	bt_asha_free(asha_dev->asha);
 	g_free(asha_dev);
@@ -496,6 +537,14 @@ static int asha_source_disconnect(struct btd_service *service)
 	return 0;
 }
 
+static void asha_source_conn_params_changed(struct btd_service *service)
+{
+	struct bt_asha_device *asha_dev = btd_service_get_user_data(service);
+
+	if (asha_dev)
+		asha_send_interval(asha_dev);
+}
+
 static struct btd_profile asha_source_profile = {
 	.name		= "asha-source",
 	.priority	= BTD_PROFILE_PRIORITY_MEDIUM,
@@ -509,6 +558,7 @@ static struct btd_profile asha_source_profile = {
 	.auto_connect	= true,
 	.accept		= asha_source_accept,
 	.disconnect	= asha_source_disconnect,
+	.conn_params_changed = asha_source_conn_params_changed,
 };
 
 static int asha_init(void)

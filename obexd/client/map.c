@@ -945,6 +945,8 @@ static void parse_type(struct map_msg *msg, const char *value)
 		type = "email";
 	else if (strcasecmp(value, "MMS") == 0)
 		type = "mms";
+	else if (strcasecmp(value, "IM") == 0)
+		type = "im";
 
 	if (g_strcmp0(msg->type, type) == 0)
 		return;
@@ -1534,8 +1536,8 @@ static GObexApparam *parse_filter_type(GObexApparam *apparam,
 			types |= 0x04; /* email */
 		else if (!g_ascii_strcasecmp(string, "mms"))
 			types |= 0x08; /* mms */
-		else
-			return NULL;
+		else if (!g_ascii_strcasecmp(string, "im"))
+			types |= 0x10; /* im */
 
 		dbus_message_iter_next(&array);
 	}
@@ -2069,7 +2071,16 @@ static void map_handle_new_message(struct map_data *map,
 	if (msg)
 		g_hash_table_remove(map->messages, &event->handle);
 
-	map_msg_create(map, event->handle, event->folder, event->msg_type);
+	msg = map_msg_create(map, event->handle, event->folder,
+							event->msg_type);
+
+	if (msg) {
+		parse_datetime(msg, event->datetime);
+		parse_subject(msg, event->subject);
+		parse_sender(msg, event->sender_name);
+		if (event->priority)
+			parse_priority(msg, event->priority);
+	}
 }
 
 static void map_handle_status_changed(struct map_data *map,
@@ -2126,6 +2137,9 @@ static void map_handle_notification(struct map_event *event, void *user_data)
 		event->msg_type);
 
 	switch (event->type) {
+	case MAP_ET_UNSUPPORTED:
+		map_handle_status_changed(map, event, "notification");
+		break;
 	case MAP_ET_NEW_MESSAGE:
 		map_handle_new_message(map, event);
 		map_handle_status_changed(map, event, "notification");
@@ -2147,6 +2161,9 @@ static void map_handle_notification(struct map_event *event, void *user_data)
 		break;
 	case MAP_ET_MESSAGE_SHIFT:
 		map_handle_folder_changed(map, event, event->folder);
+		break;
+	case MAP_ET_READ_STATUS_CHANGED:
+		map_handle_status_changed(map, event, "read-status-changed");
 		break;
 	case MAP_ET_MEMORY_FULL:
 	case MAP_ET_MEMORY_AVAILABLE:

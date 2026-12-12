@@ -46,6 +46,7 @@
 #include "src/shared/gatt-client.h"
 #include "src/shared/gatt-server.h"
 #include "src/shared/bap.h"
+#include "src/shared/ascs.h"
 #include "src/shared/tmap.h"
 #include "src/shared/gmap.h"
 
@@ -138,6 +139,7 @@ struct bap_data {
 	struct queue *bcast;
 	struct queue *bcast_snks;
 	struct queue *server_streams;
+	struct queue *cached_releases;
 	GIOChannel *listen_io;
 	bool pa_synced;
 	unsigned int pa_timer;
@@ -148,6 +150,8 @@ struct bap_data {
 };
 
 static struct queue *sessions;
+
+static void cached_release_cancel(void *data);
 
 static int setup_config(struct bap_setup *setup, bap_setup_ready_func_t cb,
 							void *user_data);
@@ -196,6 +200,7 @@ static void bap_data_free(struct bap_data *data)
 	queue_destroy(data->srcs, ep_unregister);
 	queue_destroy(data->bcast, ep_unregister);
 	queue_destroy(data->server_streams, NULL);
+	queue_destroy(data->cached_releases, cached_release_cancel);
 	data->bcast_snks = NULL;
 	queue_destroy(bcast_snks, setup_free);
 
@@ -996,8 +1001,9 @@ static int setup_close(struct bap_setup *setup, bap_setup_close_func_t cb,
 struct ep_close_data {
 	int remaining;
 	int count;
+	int err;
 	const char *path;
-	void (*cb)(int count, void *user_data);
+	void (*cb)(int count, int err, void *user_data);
 	void *user_data;
 };
 
@@ -1013,7 +1019,7 @@ static void ep_close_setup_cb(struct bap_setup *setup, void *user_data)
 		return;
 
 	if (epdata->cb)
-		epdata->cb(epdata->count, epdata->user_data);
+		epdata->cb(epdata->count, epdata->err, epdata->user_data);
 
 	free(epdata);
 }
@@ -1035,8 +1041,187 @@ static void ep_close_setup(void *data, void *user_data)
 		epdata->count++;
 }
 
+static struct bap_setup *bap_find_setup_by_stream(struct bap_data *data,
+					struct bt_bap_stream *stream);
+
+struct cached_release_data {
+	struct bap_ep *ep;
+	struct ep_close_data *epdata;
+};
+
+#define CACHED_RELEASE_TIMEOUT	10
+
+/* A ClearConfiguration waiting for a cached ASE to leave Releasing */
+struct cached_release {
+	struct bap_data *data;
+	struct bt_bap_stream *stream;
+	struct ep_close_data *epdata;
+	unsigned int timer;
+	int refs;
+};
+
+static void cached_release_unref(struct cached_release *cr)
+{
+	if (--cr->refs)
+		return;
+
+	free(cr);
+}
+
+static bool match_cached_release(const void *data, const void *match_data)
+{
+	const struct cached_release *cr = data;
+
+	return cr->stream == match_data;
+}
+
+static void cached_release_timer_destroy(void *user_data)
+{
+	struct cached_release *cr = user_data;
+
+	cr->timer = 0;
+	cached_release_unref(cr);
+}
+
+static void bap_cached_release_finish(struct bap_data *data,
+					struct bt_bap_stream *stream, int err)
+{
+	struct cached_release *cr;
+
+	/* A server may keep the codec configuration of the ASE when released,
+	 * moving it back to Codec Configured instead of Idle, which can't be
+	 * cleared, so it is done once the ASE has left Releasing either way.
+	 * All the ClearConfiguration waiting for the stream are completed
+	 * with the same result.
+	 */
+	while ((cr = queue_remove_if(data->cached_releases,
+					match_cached_release, stream))) {
+		/* The request may outlive the queue */
+		cr->data = NULL;
+
+		if (cr->timer)
+			g_source_remove(cr->timer);
+
+		if (err)
+			cr->epdata->err = err;
+
+		ep_close_setup_cb(NULL, cr->epdata);
+		cached_release_unref(cr);
+	}
+}
+
+static gboolean cached_release_timeout(gpointer user_data)
+{
+	struct cached_release *cr = user_data;
+
+	/* The source is removed by returning, so don't remove it again */
+	cr->timer = 0;
+
+	if (cr->data) {
+		DBG("stream %p", cr->stream);
+		bap_cached_release_finish(cr->data, cr->stream, -ETIMEDOUT);
+	}
+
+	return FALSE;
+}
+
+static void bap_cached_release_done(struct bap_data *data,
+					struct bt_bap_stream *stream)
+{
+	bap_cached_release_finish(data, stream, 0);
+}
+
+static void cached_release_cancel(void *data)
+{
+	struct cached_release *cr = data;
+
+	cr->data = NULL;
+
+	if (cr->timer)
+		g_source_remove(cr->timer);
+
+	cr->epdata->err = -ECANCELED;
+	ep_close_setup_cb(NULL, cr->epdata);
+	cached_release_unref(cr);
+}
+
+static void ep_release_cached_cb(struct bt_bap_stream *stream, uint8_t code,
+					uint8_t reason, void *user_data)
+{
+	struct cached_release *cr = user_data;
+
+	/* The ASE leaves Releasing once notified, which completes the release,
+	 * so only a failure completes it here, or an ASE still in Codec
+	 * Configured, as the shared layer calls it when the notification
+	 * didn't come in time.
+	 */
+	if (cr->data && (code != BT_ASCS_RSP_SUCCESS ||
+			bt_bap_stream_get_state(stream) ==
+					BT_BAP_STREAM_STATE_CONFIG))
+		bap_cached_release_finish(cr->data, stream,
+				code != BT_ASCS_RSP_SUCCESS ? -EIO :
+				-ETIMEDOUT);
+
+	cached_release_unref(cr);
+}
+
+static void ep_release_cached(struct bt_bap_stream *stream, void *user_data)
+{
+	struct cached_release_data *data = user_data;
+	struct bap_ep *ep = data->ep;
+	struct cached_release *cr, *pending;
+
+	if (bt_bap_stream_get_rpac(stream) != ep->rpac ||
+			bap_find_setup_by_stream(ep->data, stream))
+		return;
+
+	/* Wait for an earlier release as well instead of releasing again,
+	 * also when the ASE is already Releasing.
+	 */
+	pending = queue_find(ep->data->cached_releases, match_cached_release,
+								stream);
+
+	/* The server may have cached the codec configuration of a released
+	 * ASE, which has no setup anymore, so release it again.
+	 */
+	if (!pending && bt_bap_stream_get_state(stream) !=
+					BT_BAP_STREAM_STATE_CONFIG)
+		return;
+
+	DBG("stream %p", stream);
+
+	cr = new0(struct cached_release, 1);
+	cr->data = ep->data;
+	cr->stream = stream;
+	cr->epdata = data->epdata;
+	cr->refs = 1;
+
+	data->epdata->remaining++;
+
+	if (!ep->data->cached_releases)
+		ep->data->cached_releases = queue_new();
+
+	queue_push_tail(ep->data->cached_releases, cr);
+
+	if (pending)
+		return;
+
+	/* One reference for the request, and one for the timer */
+	cr->refs += 2;
+	cr->timer = g_timeout_add_seconds_full(G_PRIORITY_DEFAULT,
+				CACHED_RELEASE_TIMEOUT, cached_release_timeout,
+				cr, cached_release_timer_destroy);
+
+	if (!bt_bap_stream_release(stream, ep_release_cached_cb, cr)) {
+		cr->refs--;
+		bap_cached_release_finish(ep->data, stream, -EIO);
+	}
+}
+
 static void ep_close(struct bap_ep *ep, const char *transport_path,
-			void (*cb)(int count, void *user_data), void *user_data)
+			bool cached,
+			void (*cb)(int count, int err, void *user_data),
+			void *user_data)
 {
 	struct ep_close_data *epdata;
 
@@ -1050,6 +1235,15 @@ static void ep_close(struct bap_ep *ep, const char *transport_path,
 
 	if (ep)
 		queue_foreach(ep->setups, ep_close_setup, epdata);
+
+	/* The cached streams have to be released before replying, as an ASE
+	 * still being released can't be configured again.
+	 */
+	if (cached && ep && ep->rpac) {
+		struct cached_release_data data = { ep, epdata };
+
+		bt_bap_foreach_stream(ep->data->bap, ep_release_cached, &data);
+	}
 
 	epdata->path = NULL;
 	ep_close_setup_cb(NULL, epdata);
@@ -1302,14 +1496,16 @@ struct clear_configuration_data {
 	bool all;
 };
 
-static void clear_configuration_cb(int count, void *user_data)
+static void clear_configuration_cb(int count, int err, void *user_data)
 {
 	struct clear_configuration_data *data = user_data;
 	DBusMessage *reply;
 
 	DBG("%p", data);
 
-	if (!data->all && count == 0)
+	if (err)
+		reply = btd_error_failed(data->msg, strerror(-err));
+	else if (!data->all && count == 0)
 		reply = btd_error_invalid_args(data->msg);
 	else
 		reply = dbus_message_new_method_return(data->msg);
@@ -1338,7 +1534,8 @@ static DBusMessage *clear_configuration(DBusConnection *conn, DBusMessage *msg,
 	cbdata->all = (path == NULL);
 
 	DBG("%p %s %s", cbdata, ep->path, path ? path : "NULL");
-	ep_close(ep, path, clear_configuration_cb, cbdata);
+
+	ep_close(ep, path, !path, clear_configuration_cb, cbdata);
 	return NULL;
 }
 
@@ -1403,7 +1600,7 @@ static void reconfigure_select_cb(int err, void *user_data)
 	free(data);
 }
 
-static void reconfigure_close_cb(int count, void *user_data)
+static void reconfigure_close_cb(int count, int err, void *user_data)
 {
 	struct reconfigure_data *data = user_data;
 
@@ -1424,7 +1621,7 @@ static void ep_close_if_reconfigure(void *obj, void *user_data)
 
 	if (ep->reconfigure) {
 		data->remaining++;
-		ep_close(ep, NULL, reconfigure_close_cb, data);
+		ep_close(ep, NULL, false, reconfigure_close_cb, data);
 	}
 }
 
@@ -1464,7 +1661,7 @@ static DBusMessage *reconfigure(DBusConnection *conn, DBusMessage *msg,
 	queue_foreach(data->snks, ep_close_if_reconfigure, cbdata);
 	queue_foreach(data->srcs, ep_close_if_reconfigure, cbdata);
 
-	reconfigure_close_cb(0, cbdata);
+	reconfigure_close_cb(0, 0, cbdata);
 	return NULL;
 }
 
@@ -1475,10 +1672,23 @@ static bool stream_io_unset(const void *data, const void *user_data)
 	return !bt_bap_stream_get_io(stream);
 }
 
+static void find_lowest_unset_bis(void *data, void *user_data)
+{
+	struct bt_bap_stream *stream = data;
+	struct bt_bap_stream **lowest = user_data;
+
+	if (bt_bap_stream_get_io(stream))
+		return;
+
+	if (!*lowest || bt_bap_stream_get_qos(stream)->bcast.bis <
+				bt_bap_stream_get_qos(*lowest)->bcast.bis)
+		*lowest = stream;
+}
+
 static void iso_bcast_confirm_cb(GIOChannel *io, GError *err, void *user_data)
 {
 	struct bap_setup *setup = user_data;
-	struct bt_bap_stream *stream = setup->stream;
+	struct bt_bap_stream *stream = NULL;
 	int fd;
 	struct bap_data *bap_data = setup->data;
 
@@ -1488,12 +1698,15 @@ static void iso_bcast_confirm_cb(GIOChannel *io, GError *err, void *user_data)
 		DBG("BIG Sync completed");
 
 	/* The order of the BIS fds notified from kernel corresponds
-	 * to the order of the BISes that were enqueued before
-	 * calling bt_io_bcast_accept.
+	 * to the order of the BISes passed to bt_io_bcast_accept,
+	 * which is ascending, so the fd belongs to the stream with
+	 * the lowest BIS that has no fd yet.
 	 */
-	if (bt_bap_stream_get_io(stream))
-		stream = queue_find(bt_bap_stream_io_get_links(stream),
-				stream_io_unset, NULL);
+	find_lowest_unset_bis(setup->stream, &stream);
+	queue_foreach(bt_bap_stream_io_get_links(setup->stream),
+					find_lowest_unset_bis, &stream);
+	if (!stream)
+		return;
 
 	fd = g_io_channel_unix_get_fd(io);
 
@@ -1699,6 +1912,13 @@ static void iso_pa_sync_confirm_cb(GIOChannel *io, void *user_data)
 	 * encryption flag is also available.
 	 */
 	DBG("PA Sync done");
+
+	/* A failed PA sync is reported twice. Dropping the previous watch also
+	 * closes its io, as the watch holds the last reference.
+	 */
+	if (data->io_id)
+		g_source_remove(data->io_id);
+
 	data->io_id = g_io_add_watch(io, G_IO_OUT, big_info_report_cb,
 								user_data);
 }
@@ -3015,6 +3235,9 @@ static void bap_state(struct bt_bap_stream *stream, uint8_t old_state,
 	if (new_state == old_state && new_state != BT_BAP_STREAM_STATE_CONFIG)
 		return;
 
+	if (old_state == BT_BAP_STREAM_STATE_RELEASING)
+		bap_cached_release_done(data, stream);
+
 	setup = bap_find_setup_by_stream(data, stream);
 
 	if (setup && setup->closing) {
@@ -3702,27 +3925,17 @@ static void append_setup(void *data, void *user_data)
 {
 	struct bt_bap_stream *stream = data;
 	struct sockaddr_iso_bc *addr = user_data;
-	char *path = bt_bap_stream_get_user_data(stream);
-	int bis = 1;
-	int s_err;
-	const char *strbis = NULL;
-
-	strbis = strstr(path, "/bis");
-	if (!strbis) {
-		DBG("bis index cannot be found");
-		return;
-	}
-
-	s_err = sscanf(strbis, "/bis%d", &bis);
-	if (s_err == -1) {
-		DBG("sscanf error");
-		return;
-	}
+	uint8_t bis = bt_bap_stream_get_qos(stream)->bcast.bis;
 
 	DBG("Do BIG Sync with BIS %d", bis);
 
 	addr->bc_bis[addr->bc_num_bis] = bis;
 	addr->bc_num_bis++;
+}
+
+static int bis_cmp(const void *a, const void *b)
+{
+	return *(const uint8_t *)a - *(const uint8_t *)b;
 }
 
 static void setup_refresh_qos(void *data, void *user_data)
@@ -3744,6 +3957,8 @@ static gboolean iso_do_big_sync(GIOChannel *io, GIOCondition cond,
 	struct bt_iso_qos qos;
 	struct queue *links = bt_bap_stream_io_get_links(setup->stream);
 
+	data->io_id = 0;
+
 	DBG("BIG info received, do BIG sync");
 
 	if (data->listen_io != io) {
@@ -3756,6 +3971,10 @@ static gboolean iso_do_big_sync(GIOChannel *io, GIOCondition cond,
 	/* Append each linked BIS to the BIG sync request */
 	append_setup(setup->stream, &iso_bc_addr);
 	queue_foreach(links, append_setup, &iso_bc_addr);
+
+	/* The BIS list shall be in ascending order */
+	qsort(iso_bc_addr.bc_bis, iso_bc_addr.bc_num_bis, sizeof(uint8_t),
+								bis_cmp);
 
 	/* Refresh qos stored in setups */
 	setup->qos = *bt_bap_stream_get_qos(setup->stream);
@@ -4054,6 +4273,9 @@ static int bap_disconnect(struct btd_service *service)
 	queue_destroy(data->server_streams, NULL);
 	data->server_streams = NULL;
 
+	queue_destroy(data->cached_releases, cached_release_cancel);
+	data->cached_releases = NULL;
+
 	bt_bap_detach(data->bap);
 
 	btd_service_disconnecting_complete(service, 0);
@@ -4074,6 +4296,24 @@ static int bap_bcast_disconnect(struct btd_service *service)
 		error("BAP service not handled by profile");
 		return -EINVAL;
 	}
+
+	/* A pending PA or BIG sync calls back with one of the setups freed
+	 * below, and a PA sync kept for them is of no use any more: close
+	 * both.
+	 */
+	if (data->io_id) {
+		g_source_remove(data->io_id);
+		data->io_id = 0;
+	}
+
+	pa_sync_release(data);
+
+	if (data->listen_io) {
+		g_io_channel_shutdown(data->listen_io, TRUE, NULL);
+		g_io_channel_unref(data->listen_io);
+		data->listen_io = NULL;
+	}
+
 	/* Clean up broadcast sinks before detach (like unicast does) */
 	if (data->bcast_snks) {
 		bcast_snks = data->bcast_snks;

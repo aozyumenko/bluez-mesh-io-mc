@@ -120,6 +120,7 @@ struct request {
 	int ref_count;
 	unsigned int id;
 	unsigned int att_id;
+	struct bt_gatt_request *gatt_req;
 	void *data;
 	void (*destroy)(void *);
 };
@@ -887,7 +888,8 @@ static void ext_prop_read_cb(bool success, uint8_t att_ecode,
 	if (!success)
 		goto done;
 
-	DBG(client, "Ext. prop value: 0x%04x", (uint16_t)value[0]);
+	DBG(client, "Ext. prop value: 0x%04x",
+				length ? (uint16_t)value[0] : 0);
 
 	desc_attr = queue_pop_head(op->ext_prop_desc);
 	if (!desc_attr)
@@ -1171,10 +1173,16 @@ static void discovery_found_service(struct discovery_op *op,
 {
 	/* Skip if service already active */
 	if (!gatt_db_service_get_active(attr)) {
-		/* Skip if there are no attributes */
+		/*
+		 * Skip if there are no attributes. An inactive service left by
+		 * an interrupted discovery is already pending from
+		 * discovery_op_create(); queueing it twice makes
+		 * discovery_op_complete() free it and then dereference the
+		 * second entry.
+		 */
 		if (end == start)
 			gatt_db_service_set_active(attr, true);
-		else
+		else if (!queue_find(op->pending_svcs, NULL, attr))
 			queue_push_tail(op->pending_svcs, attr);
 
 		if (start < op->svc_first)
@@ -1460,17 +1468,23 @@ static void db_hash_read_cb(bool success, uint8_t att_ecode,
 						struct bt_gatt_result *result,
 						void *user_data)
 {
-	struct discovery_op *op = user_data;
+	struct request *req = user_data;
+	struct discovery_op *op = req->data;
 	struct bt_gatt_client *client = op->client;
 	const uint8_t *hash = NULL, *value;
 	uint16_t len, handle;
 	struct bt_gatt_iter iter;
 
+	bt_gatt_request_unref(req->gatt_req);
+	req->gatt_req = NULL;
+
 	if (!success)
 		goto discover;
 
-	bt_gatt_iter_init(&iter, result);
-	bt_gatt_iter_next_read_by_type(&iter, &handle, &len, &value);
+	if (!bt_gatt_iter_init(&iter, result) ||
+			!bt_gatt_iter_next_read_by_type(&iter, &handle,
+							&len, &value))
+		goto discover;
 
 	DBG(client, "DB Hash found: handle 0x%04x length 0x%04x",
 							handle, len);
@@ -1522,6 +1536,7 @@ static void get_first_attribute(struct gatt_db_attribute *attrib,
 static bool read_db_hash(struct discovery_op *op)
 {
 	struct bt_gatt_client *client = op->client;
+	struct request *req;
 	bt_uuid_t uuid;
 
 	/* Check if hash was already been read or there are more services to
@@ -1536,11 +1551,18 @@ static bool read_db_hash(struct discovery_op *op)
 	if (!op->hash)
 		return false;
 
-	if (!bt_gatt_read_by_type(client->att, 0x0001, 0xffff, &uuid,
-							db_hash_read_cb,
-							discovery_op_ref(op),
-							discovery_op_unref)) {
-		discovery_op_unref(op);
+	req = request_create(client);
+	if (!req)
+		return false;
+
+	req->data = discovery_op_ref(op);
+	req->destroy = discovery_op_unref;
+	req->gatt_req = bt_gatt_read_by_type_request(client->att,
+						0x0001, 0xffff, &uuid,
+						db_hash_read_cb, req,
+						request_unref);
+	if (!req->gatt_req) {
+		request_unref(req);
 		return false;
 	}
 
@@ -1550,17 +1572,23 @@ static bool read_db_hash(struct discovery_op *op)
 static void db_server_feat_read(bool success, uint8_t att_ecode,
 				struct bt_gatt_result *result, void *user_data)
 {
-	struct discovery_op *op = user_data;
+	struct request *req = user_data;
+	struct discovery_op *op = req->data;
 	struct bt_gatt_client *client = op->client;
 	const uint8_t *value;
 	uint16_t len, handle;
 	struct bt_gatt_iter iter;
 
+	bt_gatt_request_unref(req->gatt_req);
+	req->gatt_req = NULL;
+
 	if (!result)
 		return;
 
-	bt_gatt_iter_init(&iter, result);
-	bt_gatt_iter_next_read_by_type(&iter, &handle, &len, &value);
+	if (!bt_gatt_iter_init(&iter, result) ||
+			!bt_gatt_iter_next_read_by_type(&iter, &handle,
+						&len, &value) || !len)
+		return;
 
 	DBG(client, "Server Features found: handle 0x%04x "
 				"length 0x%04x value 0x%02x", handle, len,
@@ -1584,6 +1612,7 @@ static void server_feat_read_value(struct gatt_db_attribute *attrib,
 static void read_server_feat(struct discovery_op *op)
 {
 	struct bt_gatt_client *client = op->client;
+	struct request *req;
 	struct gatt_db_attribute *attr = NULL;
 	const uint8_t *feat = NULL;
 	bt_uuid_t uuid;
@@ -1600,11 +1629,18 @@ static void read_server_feat(struct discovery_op *op)
 			return;
 	}
 
-	if (!bt_gatt_read_by_type(client->att, 0x0001, 0xffff, &uuid,
-							db_server_feat_read,
-							discovery_op_ref(op),
-							discovery_op_unref))
-		discovery_op_unref(op);
+	req = request_create(client);
+	if (!req)
+		return;
+
+	req->data = discovery_op_ref(op);
+	req->destroy = discovery_op_unref;
+	req->gatt_req = bt_gatt_read_by_type_request(client->att,
+						0x0001, 0xffff, &uuid,
+						db_server_feat_read, req,
+						request_unref);
+	if (!req->gatt_req)
+		request_unref(req);
 }
 
 static void exchange_mtu_cb(bool success, uint8_t att_ecode, void *user_data)
@@ -1876,6 +1912,8 @@ static bool register_service_changed(struct bt_gatt_client *client)
 {
 	bt_uuid_t uuid;
 	struct gatt_db_attribute *attr = NULL;
+	uint8_t properties;
+	uint16_t ccc_value = 0;
 
 	bt_uuid16_create(&uuid, SVC_CHNGD_UUID);
 
@@ -1888,13 +1926,24 @@ static bool register_service_changed(struct bt_gatt_client *client)
 		return true;
 
 	/*
+	 * "Service Changed" shall be indicated, but some devices only
+	 * declare the notify property. Request indications only when they
+	 * are supported, otherwise let register_notify() pick the CCC value
+	 * from the properties.
+	 */
+	if (gatt_db_attribute_get_char_data(attr, NULL, NULL, &properties,
+							NULL, NULL) &&
+				(properties & BT_GATT_CHRC_PROP_INDICATE))
+		ccc_value = 0x0002;
+
+	/*
 	 * Register an indication handler for the "Service Changed"
 	 * characteristic and report ready only if the handler is registered
 	 * successfully.
 	 */
 	client->svc_chngd_ind_id = register_notify(client,
 					gatt_db_attribute_get_handle(attr),
-					0x0002,
+					ccc_value,
 					service_changed_register_cb,
 					service_changed_cb,
 					client, NULL);
@@ -1993,13 +2042,12 @@ static void service_changed_cb(uint16_t value_handle, const uint8_t *value,
 {
 	struct bt_gatt_client *client = user_data;
 	struct service_changed_op *op;
+	struct iovec iov = { (void *)value, length };
 	uint16_t start, end;
 
-	if (length != 4)
+	if (!util_iov_pull_le16(&iov, &start) ||
+			!util_iov_pull_le16(&iov, &end) || iov.iov_len)
 		return;
-
-	start = get_le16(value);
-	end = get_le16(value + 2);
 
 	if (start > end) {
 		DBG(client,
@@ -2260,6 +2308,7 @@ static void notify_cb(struct bt_att_chan *chan, uint16_t mtu, uint8_t opcode,
 					void *user_data)
 {
 	struct bt_gatt_client *client = user_data;
+	struct iovec iov = { (void *)pdu, length };
 	struct value_data data;
 
 	bt_gatt_client_ref(client);
@@ -2270,33 +2319,27 @@ static void notify_cb(struct bt_att_chan *chan, uint16_t mtu, uint8_t opcode,
 	memset(&data, 0, sizeof(data));
 
 	if (opcode == BT_ATT_OP_HANDLE_NFY_MULT) {
-		while (length >= 4) {
-			data.handle = get_le16(pdu);
-			length -= 2;
-			pdu += 2;
+		while (iov.iov_len >= 4) {
+			if (!util_iov_pull_le16(&iov, &data.handle) ||
+				!util_iov_pull_le16(&iov, &data.len))
+				break;
 
-			data.len = get_le16(pdu);
-			length -= 2;
-			pdu += 2;
+			if (data.len > iov.iov_len)
+				data.len = iov.iov_len;
 
-			if (data.len > length)
-				data.len = length;
-
-			data.data = pdu;
+			data.data = util_iov_pull_mem(&iov, data.len);
+			if (!data.data)
+				break;
 
 			queue_foreach(client->notify_list, notify_handler,
 								&data);
-
-			length -= data.len;
-			pdu += data.len;
 		}
 	} else {
-		data.handle = get_le16(pdu);
-		length -= 2;
-		pdu += 2;
+		if (!util_iov_pull_le16(&iov, &data.handle))
+			goto done;
 
-		data.len = length;
-		data.data = pdu;
+		data.len = iov.iov_len;
+		data.data = iov.iov_base;
 
 		queue_foreach(client->notify_list, notify_handler, &data);
 	}
@@ -2806,6 +2849,15 @@ static bool cancel_request(struct request *req)
 {
 	req->removed = true;
 
+	if (req->gatt_req) {
+		struct bt_gatt_request *gatt_req = req->gatt_req;
+
+		req->gatt_req = NULL;
+		bt_gatt_request_cancel(gatt_req);
+		bt_gatt_request_unref(gatt_req);
+		return true;
+	}
+
 	if (req->long_write)
 		return cancel_long_write_req(req->client, req);
 
@@ -2887,6 +2939,7 @@ static void read_multiple_cb(uint8_t opcode, const void *pdu, uint16_t length,
 	struct read_op *op = req->data;
 	uint8_t att_ecode;
 	bool success;
+	struct iovec iov;
 
 	if ((opcode != BT_ATT_OP_READ_MULT_RSP &&
 			opcode != BT_ATT_OP_READ_MULT_VL_RSP) ||
@@ -2918,23 +2971,35 @@ static void read_multiple_cb(uint8_t opcode, const void *pdu, uint16_t length,
 		return;
 	}
 
+	/* Keep the request alive in case a callback cancels it */
+	request_ref(req);
+
+	iov.iov_base = (void *)pdu;
+	iov.iov_len = length;
+
 	/* Parse response */
-	while (length >= 2) {
+	while (iov.iov_len >= 2 && !req->removed) {
+		const uint8_t *value;
 		uint16_t len;
 
-		len = get_le16(pdu);
-		length -= 2;
-		pdu += 2;
+		if (!util_iov_pull_le16(&iov, &len))
+			break;
 
 		/* The Length Value Tuple List may be truncated within the
 		 * first two octets of a tuple due to the size limits of the
 		 * current ATT_MTU.
 		 */
-		if (len > length)
-			length = len;
+		if (len > iov.iov_len)
+			len = iov.iov_len;
 
-		op->callback(success, att_ecode, pdu, len, op->user_data);
+		value = util_iov_pull_mem(&iov, len);
+		if (!value)
+			break;
+
+		op->callback(success, att_ecode, value, len, op->user_data);
 	}
+
+	request_unref(req);
 }
 
 unsigned int bt_gatt_client_read_multiple(struct bt_gatt_client *client,
@@ -2944,6 +3009,7 @@ unsigned int bt_gatt_client_read_multiple(struct bt_gatt_client *client,
 					bt_gatt_client_destroy_func_t destroy)
 {
 	uint8_t *pdu = newa(uint8_t, num_handles * 2);
+	struct iovec iov = { pdu, 0 };
 	struct request *req;
 	struct read_op *op;
 	uint8_t opcode;
@@ -2974,13 +3040,14 @@ unsigned int bt_gatt_client_read_multiple(struct bt_gatt_client *client,
 	req->destroy = destroy_read_op;
 
 	for (i = 0; i < num_handles; i++)
-		put_le16(handles[i], pdu + (2 * i));
+		util_iov_push_le16(&iov, handles[i]);
 
 	opcode = bt_gatt_client_get_features(client) &
 		BT_GATT_CHRC_CLI_FEAT_EATT ? BT_ATT_OP_READ_MULT_VL_REQ :
 		BT_ATT_OP_READ_MULT_REQ;
 
-	req->att_id = bt_att_send(client->att, opcode, pdu, num_handles * 2,
+	req->att_id = bt_att_send(client->att, opcode, iov.iov_base,
+							iov.iov_len,
 							read_multiple_cb, req,
 							request_unref);
 	if (!req->att_id) {
@@ -2997,6 +3064,7 @@ struct read_long_op {
 	int ref_count;
 	uint16_t value_handle;
 	uint16_t offset;
+	uint16_t max_len;
 	struct iovec iov;
 	bt_gatt_client_read_callback_t callback;
 	void *user_data;
@@ -3017,21 +3085,13 @@ static void destroy_read_long_op(void *data)
 static bool append_chunk(struct read_long_op *op, const uint8_t *data,
 								uint16_t len)
 {
-	void *buf;
-
 	/* Truncate if the data would exceed maximum length */
-	if (op->offset + len > BT_ATT_MAX_VALUE_LEN)
-		len = BT_ATT_MAX_VALUE_LEN - op->offset;
+	if (op->offset + len > op->max_len)
+		len = op->max_len - op->offset;
 
-	buf = realloc(op->iov.iov_base, op->iov.iov_len + len);
-	if (!buf)
+	if (!util_iov_append(&op->iov, data, len))
 		return false;
 
-	op->iov.iov_base = buf;
-
-	memcpy(op->iov.iov_base + op->iov.iov_len, data, len);
-
-	op->iov.iov_len += len;
 	op->offset += len;
 
 	return true;
@@ -3066,19 +3126,21 @@ static void read_long_cb(uint8_t opcode, const void *pdu,
 		goto done;
 	}
 
-	if (op->offset >= BT_ATT_MAX_VALUE_LEN)
+	if (op->offset >= op->max_len)
 		goto success;
 
 	if (length >= bt_att_get_mtu(op->client->att) - 1) {
 		uint8_t pdu[4];
+		struct iovec iov = { pdu, 0 };
 		int err;
 
-		put_le16(op->value_handle, pdu);
-		put_le16(op->offset, pdu + 2);
+		util_iov_push_le16(&iov, op->value_handle);
+		util_iov_push_le16(&iov, op->offset);
 
 		err = bt_att_resend(op->client->att, req->att_id,
 							BT_ATT_OP_READ_BLOB_REQ,
-							pdu, sizeof(pdu),
+							iov.iov_base,
+							iov.iov_len,
 							read_long_cb,
 							request_ref(req),
 							request_unref);
@@ -3099,8 +3161,9 @@ done:
 						op->iov.iov_len, op->user_data);
 }
 
-unsigned int bt_gatt_client_read_long_value(struct bt_gatt_client *client,
+static unsigned int read_long_value(struct bt_gatt_client *client,
 					uint16_t value_handle, uint16_t offset,
+					uint16_t max_len,
 					bt_gatt_client_read_callback_t callback,
 					void *user_data,
 					bt_gatt_client_destroy_func_t destroy)
@@ -3109,9 +3172,15 @@ unsigned int bt_gatt_client_read_long_value(struct bt_gatt_client *client,
 	struct read_long_op *op;
 	uint8_t att_op;
 	uint8_t pdu[4];
-	uint16_t pdu_len;
+	struct iovec iov = { pdu, 0 };
 
 	if (!client)
+		return 0;
+
+	/* Reading can't start beyond the maximum length of the value, the
+	 * length of the data appended to it would otherwise underflow.
+	 */
+	if (offset > max_len)
 		return 0;
 
 	op = new0(struct read_long_op, 1);
@@ -3125,6 +3194,7 @@ unsigned int bt_gatt_client_read_long_value(struct bt_gatt_client *client,
 	op->client = client;
 	op->value_handle = value_handle;
 	op->offset = offset;
+	op->max_len = max_len;
 	op->callback = callback;
 	op->user_data = user_data;
 	op->destroy = destroy;
@@ -3132,8 +3202,7 @@ unsigned int bt_gatt_client_read_long_value(struct bt_gatt_client *client,
 	req->data = op;
 	req->destroy = destroy_read_long_op;
 
-	put_le16(value_handle, pdu);
-	pdu_len = sizeof(value_handle);
+	util_iov_push_le16(&iov, value_handle);
 
 	/*
 	 * Core v4.2, part F, section 1.3.4.4.5:
@@ -3149,15 +3218,14 @@ unsigned int bt_gatt_client_read_long_value(struct bt_gatt_client *client,
 
 	if (op->offset) {
 		att_op = BT_ATT_OP_READ_BLOB_REQ;
-		pdu_len += sizeof(op->offset);
-
-		put_le16(op->offset, pdu + 2);
+		util_iov_push_le16(&iov, op->offset);
 	} else {
 		att_op = BT_ATT_OP_READ_REQ;
 	}
 
-	req->att_id = bt_att_send(client->att, att_op, pdu, pdu_len,
-					read_long_cb, req, request_unref);
+	req->att_id = bt_att_send(client->att, att_op, iov.iov_base,
+					iov.iov_len, read_long_cb, req,
+					request_unref);
 
 	if (!req->att_id) {
 		op->destroy = NULL;
@@ -3168,12 +3236,42 @@ unsigned int bt_gatt_client_read_long_value(struct bt_gatt_client *client,
 	return req->id;
 }
 
+unsigned int bt_gatt_client_read_long_value(struct bt_gatt_client *client,
+					uint16_t value_handle, uint16_t offset,
+					bt_gatt_client_read_callback_t callback,
+					void *user_data,
+					bt_gatt_client_destroy_func_t destroy)
+{
+	return read_long_value(client, value_handle, offset,
+					BT_ATT_MAX_VALUE_LEN, callback,
+					user_data, destroy);
+}
+
+/*
+ * Same as bt_gatt_client_read_long_value but allows the caller to accept
+ * values longer than the 512 octets permitted by the specification
+ * (Core v5.4, Vol 3, Part F, Section 3.2.9), as sent by some non-compliant
+ * peripherals. Reading stops once max_len octets have been received.
+ */
+unsigned int bt_gatt_client_read_long_value_max_len(
+					struct bt_gatt_client *client,
+					uint16_t value_handle, uint16_t offset,
+					uint16_t max_len,
+					bt_gatt_client_read_callback_t callback,
+					void *user_data,
+					bt_gatt_client_destroy_func_t destroy)
+{
+	return read_long_value(client, value_handle, offset, max_len,
+					callback, user_data, destroy);
+}
+
 unsigned int bt_gatt_client_write_without_response(
 					struct bt_gatt_client *client,
 					uint16_t value_handle,
 					bool signed_write,
 					const uint8_t *value, uint16_t length) {
 	uint8_t *pdu = newa(uint8_t, 2 + length);
+	struct iovec iov = { pdu, 0 };
 	struct request *req;
 	int security;
 	uint8_t op;
@@ -3193,11 +3291,11 @@ unsigned int bt_gatt_client_write_without_response(
 	} else
 		op = BT_ATT_OP_WRITE_CMD;
 
-	put_le16(value_handle, pdu);
-	memcpy(pdu + 2, value, length);
+	util_iov_push_le16(&iov, value_handle);
+	util_iov_push_mem(&iov, length, value);
 
-	req->att_id = bt_att_send(client->att, op, pdu, 2 + length, NULL, req,
-								request_unref);
+	req->att_id = bt_att_send(client->att, op, iov.iov_base, iov.iov_len,
+						NULL, req, request_unref);
 	if (!req->att_id) {
 		request_unref(req);
 		return 0;
@@ -3255,6 +3353,7 @@ unsigned int bt_gatt_client_write_value(struct bt_gatt_client *client,
 	struct request *req;
 	struct write_op *op;
 	uint8_t *pdu = newa(uint8_t, 2 + length);
+	struct iovec iov = { pdu, 0 };
 
 	if (!client)
 		return 0;
@@ -3274,11 +3373,11 @@ unsigned int bt_gatt_client_write_value(struct bt_gatt_client *client,
 	req->data = op;
 	req->destroy = destroy_write_op;
 
-	put_le16(value_handle, pdu);
-	memcpy(pdu + 2, value, length);
+	util_iov_push_le16(&iov, value_handle);
+	util_iov_push_mem(&iov, length, value);
 
 	req->att_id = bt_att_send(client->att, BT_ATT_OP_WRITE_REQ,
-							pdu, 2 + length,
+						iov.iov_base, iov.iov_len,
 							write_cb, req,
 							request_unref);
 	if (!req->att_id) {
@@ -3327,22 +3426,22 @@ static void handle_next_prep_write(struct request *req)
 {
 	struct long_write_op *op = req->data;
 	bool success = true;
-	uint8_t *pdu;
+	struct iovec iov = {};
 	int err;
 
-	pdu = malloc(op->cur_length + 4);
-	if (!pdu) {
+	iov.iov_base = malloc(op->cur_length + 4);
+	if (!iov.iov_base) {
 		success = false;
 		goto done;
 	}
 
-	put_le16(op->value_handle, pdu);
-	put_le16(op->offset + op->index, pdu + 2);
-	memcpy(pdu + 4, op->value + op->index, op->cur_length);
+	util_iov_push_le16(&iov, op->value_handle);
+	util_iov_push_le16(&iov, op->offset + op->index);
+	util_iov_push_mem(&iov, op->cur_length, op->value + op->index);
 
 	err = bt_att_resend(op->client->att, req->att_id,
 						BT_ATT_OP_PREP_WRITE_REQ,
-						pdu, op->cur_length + 4,
+						iov.iov_base, iov.iov_len,
 						prepare_write_cb,
 						request_ref(req),
 						request_unref);
@@ -3351,7 +3450,7 @@ static void handle_next_prep_write(struct request *req)
 		success = false;
 	}
 
-	free(pdu);
+	free(iov.iov_base);
 
 	/* If so far successful, then the operation should continue.
 	 * Otherwise, there was an error and the procedure should be
@@ -3471,20 +3570,15 @@ static void prepare_write_cb(uint8_t opcode, const void *pdu, uint16_t length,
 	}
 
 	if (op->reliable) {
-		if (!pdu || length != (op->cur_length + 4)) {
-			success = false;
-			reliable_error = true;
-			goto done;
-		}
+		struct iovec iov = { (void *)pdu, length };
+		struct iovec value = { op->value + op->index, op->cur_length };
+		uint16_t handle, offset;
 
-		if (get_le16(pdu) != op->value_handle ||
-				get_le16(pdu + 2) != (op->offset + op->index)) {
-			success = false;
-			reliable_error = true;
-			goto done;
-		}
-
-		if (memcmp(pdu + 4, op->value + op->index, op->cur_length)) {
+		if (!pdu || !util_iov_pull_le16(&iov, &handle) ||
+				!util_iov_pull_le16(&iov, &offset) ||
+				handle != op->value_handle ||
+				offset != (op->offset + op->index) ||
+				util_iov_memcmp(&iov, &value)) {
 			success = false;
 			reliable_error = true;
 			goto done;
@@ -3522,7 +3616,7 @@ unsigned int bt_gatt_client_write_long_value(struct bt_gatt_client *client,
 {
 	struct request *req;
 	struct long_write_op *op;
-	uint8_t *pdu;
+	struct iovec iov = {};
 
 	if (!client)
 		return 0;
@@ -3571,22 +3665,23 @@ unsigned int bt_gatt_client_write_long_value(struct bt_gatt_client *client,
 		return req->id;
 	}
 
-	pdu = malloc(op->cur_length + 4);
-	if (!pdu) {
+	iov.iov_base = malloc(op->cur_length + 4);
+	if (!iov.iov_base) {
 		free(op->value);
 		free(op);
 		return 0;
 	}
 
-	put_le16(value_handle, pdu);
-	put_le16(offset, pdu + 2);
-	memcpy(pdu + 4, op->value, op->cur_length);
+	util_iov_push_le16(&iov, value_handle);
+	util_iov_push_le16(&iov, offset);
+	util_iov_push_mem(&iov, op->cur_length, op->value);
 
 	req->att_id = bt_att_send(client->att, BT_ATT_OP_PREP_WRITE_REQ,
-							pdu, op->cur_length + 4,
+							iov.iov_base,
+							iov.iov_len,
 							prepare_write_cb, req,
 							request_unref);
-	free(pdu);
+	free(iov.iov_base);
 
 	if (!req->att_id) {
 		op->destroy = NULL;
@@ -3623,6 +3718,8 @@ static void prep_write_cb(uint8_t opcode, const void *pdu, uint16_t length,
 {
 	struct request *req = user_data;
 	struct prep_write_op *op = req->data;
+	struct iovec rsp = { (void *)pdu, length };
+	struct iovec exp = { op->pdu, op->pdu_len };
 	bool success;
 	uint8_t att_ecode;
 	bool reliable_error;
@@ -3641,8 +3738,7 @@ static void prep_write_cb(uint8_t opcode, const void *pdu, uint16_t length,
 		goto done;
 	}
 
-	if (!pdu || length != op->pdu_len ||
-					memcmp(pdu, op->pdu, op->pdu_len)) {
+	if (!pdu || util_iov_memcmp(&rsp, &exp)) {
 		success = false;
 		reliable_error = true;
 		att_ecode = 0;
@@ -3694,6 +3790,7 @@ unsigned int bt_gatt_client_prepare_write(struct bt_gatt_client *client,
 	struct request *req;
 	struct prep_write_op *op;
 	uint8_t *pdu = newa(uint8_t, 4 + length);
+	struct iovec iov = { pdu, 0 };
 
 	if (!client)
 		return 0;
@@ -3725,35 +3822,30 @@ unsigned int bt_gatt_client_prepare_write(struct bt_gatt_client *client,
 	req->destroy = destroy_prep_write_op;
 	req->prep_write = true;
 
-	put_le16(value_handle, pdu);
-	put_le16(offset, pdu + 2);
-	memcpy(pdu + 4, value, length);
+	util_iov_push_le16(&iov, value_handle);
+	util_iov_push_le16(&iov, offset);
+	util_iov_push_mem(&iov, length, value);
 
 	/*
 	 * Before sending command we need to remember pdu as we need to validate
-	 * it in the response. Store handle, offset and value. Therefore
-	 * increase length by 4 (handle + offset) as we need it in couple places
-	 * below
+	 * it in the response. Store handle, offset and value.
 	 */
-	length += 4;
-
-	op->pdu = malloc(length);
+	op->pdu = util_memdup(iov.iov_base, iov.iov_len);
 	if (!op->pdu) {
 		op->destroy = NULL;
 		request_unref(req);
 		return 0;
 	}
 
-	memcpy(op->pdu, pdu, length);
-	op->pdu_len = length;
+	op->pdu_len = iov.iov_len;
 
 	/*
 	 * Now we are ready to send command
 	 * Note that request_unref will be done on write execute
 	 */
-	req->att_id = bt_att_send(client->att, BT_ATT_OP_PREP_WRITE_REQ, pdu,
-					length, prep_write_cb, req,
-					NULL);
+	req->att_id = bt_att_send(client->att, BT_ATT_OP_PREP_WRITE_REQ,
+					iov.iov_base, iov.iov_len,
+					prep_write_cb, req, NULL);
 	if (!req->att_id) {
 		op->destroy = NULL;
 		request_unref(req);

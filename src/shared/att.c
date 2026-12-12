@@ -61,6 +61,7 @@ struct bt_att {
 	bool close_on_unref;
 	struct queue *chans;
 	uint8_t enc_size;
+	uint8_t mic_len;
 	uint16_t mtu;			/* Biggest possible MTU */
 
 	struct queue *notify_list;	/* List of registered callbacks */
@@ -129,6 +130,8 @@ static const struct {
 	{ BT_ATT_OP_READ_BLOB_RSP,		ATT_OP_TYPE_RSP },
 	{ BT_ATT_OP_READ_MULT_REQ,		ATT_OP_TYPE_REQ },
 	{ BT_ATT_OP_READ_MULT_RSP,		ATT_OP_TYPE_RSP },
+	{ BT_ATT_OP_READ_MULT_VL_REQ,		ATT_OP_TYPE_REQ },
+	{ BT_ATT_OP_READ_MULT_VL_RSP,		ATT_OP_TYPE_RSP },
 	{ BT_ATT_OP_READ_BY_GRP_TYPE_REQ,	ATT_OP_TYPE_REQ },
 	{ BT_ATT_OP_READ_BY_GRP_TYPE_RSP,	ATT_OP_TYPE_RSP },
 	{ BT_ATT_OP_WRITE_REQ,			ATT_OP_TYPE_REQ },
@@ -172,6 +175,7 @@ static const struct {
 	{ BT_ATT_OP_READ_REQ,			BT_ATT_OP_READ_RSP },
 	{ BT_ATT_OP_READ_BLOB_REQ,		BT_ATT_OP_READ_BLOB_RSP },
 	{ BT_ATT_OP_READ_MULT_REQ,		BT_ATT_OP_READ_MULT_RSP },
+	{ BT_ATT_OP_READ_MULT_VL_REQ,		BT_ATT_OP_READ_MULT_VL_RSP },
 	{ BT_ATT_OP_READ_BY_GRP_TYPE_REQ,	BT_ATT_OP_READ_BY_GRP_TYPE_RSP },
 	{ BT_ATT_OP_WRITE_REQ,			BT_ATT_OP_WRITE_RSP },
 	{ BT_ATT_OP_PREP_WRITE_REQ,		BT_ATT_OP_PREP_WRITE_RSP },
@@ -335,7 +339,9 @@ static bool encode_pdu(struct bt_att *att, struct att_send_op *op,
 {
 	uint16_t pdu_len = 1;
 	struct sign_info *sign = att->local_sign;
+	struct iovec iov;
 	uint32_t sign_cnt;
+	void *sig;
 
 	if (sign && (op->opcode & ATT_OP_SIGNED_MASK))
 		pdu_len += BT_ATT_SIGNATURE_LEN;
@@ -351,9 +357,12 @@ static bool encode_pdu(struct bt_att *att, struct att_send_op *op,
 	if (!op->pdu)
 		return false;
 
-	((uint8_t *) op->pdu)[0] = op->opcode;
-	if (pdu_len > 1)
-		memcpy(op->pdu + 1, pdu, length);
+	iov.iov_base = op->pdu;
+	iov.iov_len = 0;
+
+	util_iov_push_u8(&iov, op->opcode);
+	if (length && pdu)
+		util_iov_push_mem(&iov, length, pdu);
 
 	if (!sign || !(op->opcode & ATT_OP_SIGNED_MASK) || !att->crypto)
 		return true;
@@ -361,8 +370,13 @@ static bool encode_pdu(struct bt_att *att, struct att_send_op *op,
 	if (!sign->counter(&sign_cnt, sign->user_data))
 		goto fail;
 
-	if ((bt_crypto_sign_att(att->crypto, sign->key, op->pdu, 1 + length,
-				sign_cnt, &((uint8_t *) op->pdu)[1 + length])))
+	sig = util_iov_push(&iov, BT_ATT_SIGNATURE_LEN);
+	if (!sig)
+		goto fail;
+
+	if ((bt_crypto_sign_att(att->crypto, sign->key, op->pdu,
+				iov.iov_len - BT_ATT_SIGNATURE_LEN,
+				sign_cnt, sig)))
 		return true;
 
 	DBG(att, "ATT unable to generate signature");
@@ -975,7 +989,7 @@ static void respond_not_supported(struct bt_att *att, uint8_t opcode)
 
 static bool handle_signed(struct bt_att *att, uint8_t *pdu, ssize_t pdu_len)
 {
-	uint8_t *signature;
+	struct iovec iov = { pdu, pdu_len };
 	uint32_t sign_cnt;
 	struct sign_info *sign;
 	uint8_t opcode = pdu[0];
@@ -988,8 +1002,10 @@ static bool handle_signed(struct bt_att *att, uint8_t *pdu, ssize_t pdu_len)
 	if (!sign)
 		goto fail;
 
-	signature = pdu + (pdu_len - BT_ATT_SIGNATURE_LEN);
-	sign_cnt = get_le32(signature);
+	/* Skip to the signature trailer, the counter is its first field */
+	if (!util_iov_pull(&iov, pdu_len - BT_ATT_SIGNATURE_LEN) ||
+			!util_iov_pull_le32(&iov, &sign_cnt))
+		goto fail;
 
 	/* Validate counter */
 	if (!sign->counter(&sign_cnt, sign->user_data))
@@ -1013,6 +1029,7 @@ static void handle_notify(struct bt_att_chan *chan, uint8_t *pdu,
 	struct bt_att *att = chan->att;
 	const struct queue_entry *entry;
 	bool found;
+	bool verified = false;
 	uint8_t opcode = pdu[0];
 
 	bt_att_ref(att);
@@ -1028,10 +1045,15 @@ static void handle_notify(struct bt_att_chan *chan, uint8_t *pdu,
 		if (!opcode_match(notify->opcode, opcode))
 			continue;
 
-		if ((opcode & ATT_OP_SIGNED_MASK) && att->crypto) {
-			if (!handle_signed(att, pdu, pdu_len))
+		if ((opcode & ATT_OP_SIGNED_MASK) && att->crypto && !verified) {
+			if (!handle_signed(att, pdu, pdu_len)) {
+				bt_att_unref(att);
 				return;
+			}
+
+			/* Verify and strip the signature only once */
 			pdu_len -= BT_ATT_SIGNATURE_LEN;
+			verified = true;
 		}
 
 		/* BLUETOOTH CORE SPECIFICATION Version 5.1 | Vol 3, Part G
@@ -1064,12 +1086,19 @@ static void handle_notify(struct bt_att_chan *chan, uint8_t *pdu,
 	}
 
 not_supported:
-	/*
-	 * If this was not a command and no handler was registered for it,
-	 * respond with "Not Supported"
-	 */
-	if (!found && get_op_type(opcode) != ATT_OP_TYPE_CMD)
-		respond_not_supported(att, opcode);
+	if (!found) {
+		/*
+		 * An indication can only be answered with a confirmation, an
+		 * Error Response leaves the peer waiting until its ATT
+		 * transaction times out. If this was not a command and no
+		 * handler was registered for it, respond with "Not Supported".
+		 */
+		if (opcode == BT_ATT_OP_HANDLE_IND)
+			bt_att_chan_send(chan, BT_ATT_OP_HANDLE_CONF, NULL, 0,
+						NULL, NULL, NULL);
+		else if (get_op_type(opcode) != ATT_OP_TYPE_CMD)
+			respond_not_supported(att, opcode);
+	}
 
 	bt_att_unref(att);
 }
@@ -2109,6 +2138,44 @@ void bt_att_set_enc_key_size(struct bt_att *att, uint8_t enc_size)
 		return;
 
 	att->enc_size = enc_size;
+}
+
+static uint8_t bt_att_chan_get_mic_len(struct bt_att_chan *chan)
+{
+	struct bt_security sec;
+	socklen_t len;
+
+	if (chan->type == BT_ATT_LOCAL)
+		return chan->att->mic_len;
+
+	memset(&sec, 0, sizeof(sec));
+	len = sizeof(sec);
+	if (getsockopt(chan->fd, SOL_BLUETOOTH, BT_SECURITY, &sec, &len) < 0)
+		return 0;
+
+	return sec.mic_len;
+}
+
+uint8_t bt_att_get_mic_len(struct bt_att *att)
+{
+	struct bt_att_chan *chan;
+
+	if (!att)
+		return 0;
+
+	chan = queue_peek_tail(att->chans);
+	if (!chan)
+		return 0;
+
+	return bt_att_chan_get_mic_len(chan);
+}
+
+void bt_att_set_mic_len(struct bt_att *att, uint8_t mic_len)
+{
+	if (!att)
+		return;
+
+	att->mic_len = mic_len;
 }
 
 static bool sign_set_key(struct sign_info **sign, uint8_t key[16],

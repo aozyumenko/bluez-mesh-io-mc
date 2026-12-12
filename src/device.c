@@ -155,6 +155,7 @@ struct bearer_state {
 	bool svc_resolved;
 	bool initiator;
 	bool connectable;
+	uint8_t disconn_reason;
 	time_t last_seen;
 	time_t last_used;
 };
@@ -1703,7 +1704,6 @@ static void device_set_wake_allowed_complete(struct btd_device *device)
 static void set_wake_allowed_complete(uint8_t status, uint16_t length,
 					 const void *param, void *user_data)
 {
-	const struct mgmt_rp_set_device_flags *rp = param;
 	struct btd_device *dev = user_data;
 
 	if (status != MGMT_STATUS_SUCCESS) {
@@ -1717,15 +1717,7 @@ static void set_wake_allowed_complete(uint8_t status, uint16_t length,
 		}
 		dev->pending_wake_allowed = FALSE;
 		dev->pending_flags = 0;
-		return;
 	}
-
-	if (length < sizeof(*rp)) {
-		error("Too small Set Device Flags complete event: %d", length);
-		return;
-	}
-
-	btd_device_flags_changed(dev, dev->supported_flags, dev->pending_flags);
 }
 
 void device_set_wake_allowed(struct btd_device *device, bool wake_allowed,
@@ -1760,24 +1752,12 @@ void device_set_wake_allowed(struct btd_device *device, bool wake_allowed,
 					set_wake_allowed_complete, device);
 }
 
-static void set_past_complete(uint8_t status, uint16_t length,
+static void set_flags_complete(uint8_t status, uint16_t length,
 					 const void *param, void *user_data)
 {
-	const struct mgmt_rp_set_device_flags *rp = param;
-	struct btd_device *dev = user_data;
-
-	if (status != MGMT_STATUS_SUCCESS) {
+	if (status != MGMT_STATUS_SUCCESS)
 		error("Set device flags return status: %s",
 					mgmt_errstr(status));
-		return;
-	}
-
-	if (length < sizeof(*rp)) {
-		error("Too small Set Device Flags complete event: %d", length);
-		return;
-	}
-
-	btd_device_flags_changed(dev, dev->supported_flags, dev->pending_flags);
 }
 
 void device_set_past_support(struct btd_device *device, bool value)
@@ -1804,10 +1784,40 @@ void device_set_past_support(struct btd_device *device, bool value)
 		flags &= ~DEVICE_FLAG_PAST;
 
 	err = adapter_set_device_flags(device->adapter, device, flags,
-					set_past_complete, device);
+					set_flags_complete, device);
 
 	if (err)
 		error("Failed to set past support: %s", strerror(-err));
+}
+
+/* Set Address Resolution on a device with privacy, as
+ * adapter_set_device_flags() does when another flag is set: a device that
+ * is never added to the connect list would otherwise not get it, and the
+ * kernel then keeps its IRK out of the resolving list.
+ */
+void device_set_addr_resolution(struct btd_device *device)
+{
+	uint32_t flags;
+	int err;
+
+	if (!device || device->bdaddr_type == BDADDR_BREDR)
+		return;
+
+	if (!btd_adapter_has_settings(device->adapter,
+					MGMT_SETTING_LL_PRIVACY) ||
+			!btd_opts.defaults.le.addr_resolution ||
+			!device_get_privacy(device))
+		return;
+
+	flags = device->current_flags | device->pending_flags;
+	if (flags & DEVICE_FLAG_ADDRESS_RESOLUTION)
+		return;
+
+	err = adapter_set_device_flags(device->adapter, device,
+					flags | DEVICE_FLAG_ADDRESS_RESOLUTION,
+					set_flags_complete, device);
+	if (err)
+		error("Failed to set address resolution: %s", strerror(-err));
 }
 
 static gboolean
@@ -2369,19 +2379,34 @@ static void device_set_auto_connect(struct btd_device *device, gboolean enable)
 	adapter_connect_list_add(device->adapter, device);
 }
 
+/*
+ * If device is not trusted disable connections through passive scanning
+ * until Connect is called
+ */
+void device_pause_auto_connect(struct btd_device *device)
+{
+	if (!device->auto_connect || device->trusted)
+		return;
+
+	device->disable_auto_connect = TRUE;
+	device_set_auto_connect(device, FALSE);
+}
+
+void device_resume_auto_connect(struct btd_device *device)
+{
+	if (!device->disable_auto_connect)
+		return;
+
+	device->disable_auto_connect = FALSE;
+	device_set_auto_connect(device, TRUE);
+}
+
 static DBusMessage *dev_disconnect(DBusConnection *conn, DBusMessage *msg,
 							void *user_data)
 {
 	struct btd_device *device = user_data;
 
-	/*
-	 * If device is not trusted disable connections through passive
-	 * scanning until Device1.Connect is called
-	 */
-	if (device->auto_connect && !device->trusted) {
-		device->disable_auto_connect = TRUE;
-		device_set_auto_connect(device, FALSE);
-	}
+	device_pause_auto_connect(device);
 
 	device_request_disconnect(device, msg);
 
@@ -2926,11 +2951,7 @@ static DBusMessage *dev_connect(DBusConnection *conn, DBusMessage *msg,
 			return dbus_message_new_method_return(msg);
 
 		btd_device_set_temporary(dev, false);
-
-		if (dev->disable_auto_connect) {
-			dev->disable_auto_connect = FALSE;
-			device_set_auto_connect(dev, TRUE);
-		}
+		device_resume_auto_connect(dev);
 
 		err = device_connect_le(dev);
 		if (err < 0)
@@ -3480,10 +3501,7 @@ static DBusMessage *pair_device(DBusConnection *conn, DBusMessage *msg,
 	 * this in the ATT connect callback)
 	 */
 	if (bdaddr_type != BDADDR_BREDR) {
-		if (device->disable_auto_connect) {
-			device->disable_auto_connect = FALSE;
-			device_set_auto_connect(device, TRUE);
-		}
+		device_resume_auto_connect(device);
 
 		if (!state->connected && btd_le_connect_before_pairing())
 			err = device_connect_le(device);
@@ -3856,6 +3874,11 @@ bool btd_device_bdaddr_type_connected(struct btd_device *dev, uint8_t type)
 	return dev->le_state.connected;
 }
 
+uint8_t btd_device_get_disconnect_reason(struct btd_device *dev, uint8_t type)
+{
+	return get_state(dev, type)->disconn_reason;
+}
+
 bool btd_device_bdaddr_type_connectable(struct btd_device *dev, uint8_t type)
 {
 	if (type == BDADDR_BREDR)
@@ -4063,6 +4086,7 @@ void device_remove_connection(struct btd_device *device, uint8_t bdaddr_type,
 
 	state->connected = false;
 	state->initiator = false;
+	state->disconn_reason = reason;
 	device->general_connect = FALSE;
 
 	device_set_svc_refreshed(device, false);
@@ -5456,9 +5480,26 @@ void device_merge_duplicate(struct btd_device *dev, struct btd_device *dup)
 {
 	GSList *l;
 
-	DBG("");
+	DBG("dev path '%s', dup dev path '%s'", dev->path, dup->path);
 
-	dev->bredr = dup->bredr;
+	/* dup keeps its own bearer, which is destroyed along with it, so
+	 * dev needs a bearer of its own unless it already has one.
+	 */
+	if (!dev->bredr)
+		dev->bredr = btd_bearer_new(dev, BDADDR_BREDR);
+
+	/* Connection state stays with dup, which owns the link and gets
+	 * its disconnection, so only the pairing state is inherited.
+	 */
+	if (dup->bredr_state.paired && !dev->bredr_state.paired) {
+		dev->bredr_state.paired = true;
+		btd_bearer_paired(dev->bredr);
+	}
+
+	if (dup->bredr_state.bonded && !dev->bredr_state.bonded) {
+		dev->bredr_state.bonded = true;
+		btd_bearer_bonded(dev->bredr);
+	}
 
 	dev->trusted = dup->trusted;
 	dev->blocked = dup->blocked;
@@ -5558,6 +5599,7 @@ static void device_remove_stored(struct btd_device *device)
 	GError *gerr = NULL;
 	char *data;
 	gsize length = 0;
+	gboolean changed = FALSE;
 
 	if (device->bredr_state.bonded)
 		device_remove_bonding(device, BDADDR_BREDR);
@@ -5588,20 +5630,24 @@ static void device_remove_stored(struct btd_device *device)
 		g_key_file_free(key_file);
 		return;
 	}
-	g_key_file_remove_group(key_file, "ServiceRecords", NULL);
-	g_key_file_remove_group(key_file, "Attributes", NULL);
-	g_key_file_remove_group(key_file, "Endpoints", NULL);
+	changed |= g_key_file_remove_group(key_file, "ServiceRecords", NULL);
+	changed |= g_key_file_remove_group(key_file, "Attributes", NULL);
+	changed |= g_key_file_remove_group(key_file, "Endpoints", NULL);
 
 	data = g_key_file_to_data(key_file, &length, NULL);
-	if (length > 0) {
+	if (length == 0) {
+		unlink(filename);
+	} else if (changed) {
+		/* Only rewrite the file if a group was removed: a device that
+		 * was only seen while discovering has nothing to drop, and
+		 * g_file_set_contents() fsyncs on the main loop.
+		 */
 		create_file(filename, 0600);
 		if (!g_file_set_contents(filename, data, length, &gerr)) {
 			error("Unable set contents for %s: (%s)", filename,
 								gerr->message);
 			g_error_free(gerr);
 		}
-	} else {
-		unlink(filename);
 	}
 
 	g_free(data);
@@ -6530,6 +6576,8 @@ static void gatt_server_init(struct btd_device *device,
 		bt_gatt_server_set_permissions(device->server, false);
 
 	bt_gatt_server_set_debug(device->server, gatt_debug, NULL, NULL);
+	bt_gatt_server_set_mnotify_timeout(device->server,
+						btd_opts.gatt_mnotify);
 
 	btd_gatt_database_server_connected(database, device->server);
 }
@@ -6762,8 +6810,10 @@ static void att_connect_cb(GIOChannel *io, GError *gerr, gpointer user_data)
 	if (gerr) {
 		DBG("%s", gerr->message);
 
-		if (g_error_matches(gerr, BT_IO_ERROR, ECONNABORTED))
+		if (g_error_matches(gerr, BT_IO_ERROR, ECONNABORTED)) {
+			err = -ECONNABORTED;
 			goto done;
+		}
 
 		if (device_get_auto_connect(device)) {
 			DBG("Enabling automatic connections");
@@ -8504,6 +8554,32 @@ void btd_device_set_conn_param(struct btd_device *device, uint16_t min_interval,
 					device->bdaddr_type, min_interval,
 					max_interval, latency,
 					timeout);
+}
+
+void device_set_le_conn_params(struct btd_device *device, uint32_t interval,
+				uint16_t latency, uint16_t supv_timeout,
+				uint16_t subrate)
+{
+	GSList *l;
+
+	btd_bearer_conn_params(device->le, interval, latency, supv_timeout,
+								subrate);
+
+	for (l = device->services; l; l = l->next) {
+		struct btd_service *service = l->data;
+		struct btd_profile *profile = btd_service_get_profile(service);
+
+		if (profile && profile->conn_params_changed)
+			profile->conn_params_changed(service);
+	}
+}
+
+bool btd_device_get_conn_params(struct btd_device *device, uint32_t *interval,
+				uint16_t *latency, uint16_t *supv_timeout,
+				uint16_t *subrate)
+{
+	return btd_bearer_get_conn_params(device->le, interval, latency,
+						supv_timeout, subrate);
 }
 
 void btd_device_foreach_service_data(struct btd_device *dev, bt_ad_func_t func,
